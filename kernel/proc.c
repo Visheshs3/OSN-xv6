@@ -3,8 +3,12 @@
 #include "memlayout.h"
 #include "riscv.h"
 #include "spinlock.h"
+#include "memstat.h"
 #include "proc.h"
 #include "defs.h"
+#include "fs.h"
+#include "stat.h"
+#include "file.h"
 
 struct cpu cpus[NCPU];
 
@@ -140,6 +144,19 @@ found:
     return 0;
   }
 
+  p->next_fifo_seq = 0;
+  p->resident_page_count = 0;
+  p->num_swapped_pages = 0;
+  p->swap_file = 0;
+  p->exe_file = 0;
+  for (int i = 0; i < MAX_RESIDENT_PAGES; i++) {
+    p->resident_pages[i].va = 0;
+    p->resident_pages[i].seq = -1;
+  }
+  for (int i = 0; i < MAX_SWAP_PAGES / 32; i++) {
+    p->swap_slot_usage[i] = 0;
+  }
+
   // Set up new context to start executing at forkret,
   // which returns to user space.
   memset(&p->context, 0, sizeof(p->context));
@@ -154,13 +171,18 @@ found:
 // p->lock must be held.
 static void
 freeproc(struct proc *p)
-{
+{ 
+  if(p->exe_file) {
+    iput(p->exe_file);
+    p->exe_file = 0;
+  }
   if(p->trapframe)
     kfree((void*)p->trapframe);
   p->trapframe = 0;
   if(p->pagetable)
-    proc_freepagetable(p->pagetable, p->sz);
+    proc_freepagetable(p->pagetable, p->sz, p->stackpages);
   p->pagetable = 0;
+  p->stackpages = 0;
   p->sz = 0;
   p->pid = 0;
   p->parent = 0;
@@ -208,10 +230,13 @@ proc_pagetable(struct proc *p)
 // Free a process's page table, and free the
 // physical memory it refers to.
 void
-proc_freepagetable(pagetable_t pagetable, uint64 sz)
+proc_freepagetable(pagetable_t pagetable, uint64 sz,uint64 stackpages)
 {
   uvmunmap(pagetable, TRAMPOLINE, 1, 0);
   uvmunmap(pagetable, TRAPFRAME, 1, 0);
+  uint64 bp = TRAPFRAME - (stackpages + 1)*PGSIZE;
+  if(stackpages)
+  uvmunmap(pagetable,bp, stackpages + 1, 1);
   uvmfree(pagetable, sz);
 }
 
@@ -227,6 +252,11 @@ userinit(void)
   p->cwd = namei("/");
 
   p->state = RUNNABLE;
+  uint64 stack_top = TRAPFRAME;
+  uint64 stack_bottom = stack_top - (USERSTACK + 1) * PGSIZE;
+  uvmalloc(p->pagetable, stack_bottom, stack_top, PTE_W | PTE_R);
+  uvmclear(p->pagetable, stack_bottom);
+  p->stackpages = USERSTACK;
 
   release(&p->lock);
 }
@@ -244,13 +274,13 @@ growproc(int n)
     if(sz + n > TRAPFRAME) {
       return -1;
     }
-    if((sz = uvmalloc(p->pagetable, sz, sz + n, PTE_W)) == 0) {
-      return -1;
-    }
-  } else if(n < 0){
-    sz = uvmdealloc(p->pagetable, sz, sz + n);
+    p->sz = sz + n;
   }
-  p->sz = sz;
+  else if(n < 0){
+    sz = uvmdealloc(p->pagetable, sz, sz + n);
+    p->sz = sz;
+  }
+  
   return 0;
 }
 
@@ -269,12 +299,28 @@ kfork(void)
   }
 
   // Copy user memory from parent to child.
-  if(uvmcopy(p->pagetable, np->pagetable, p->sz) < 0){
+  if(uvmcopy(p->pagetable, np->pagetable, p->sz, p->stackpages) < 0){
     freeproc(np);
     release(&np->lock);
     return -1;
   }
+  np->resident_page_count = p->resident_page_count;
+  np->next_fifo_seq = p->next_fifo_seq;
+  for(int i = 0; i < MAX_RESIDENT_PAGES; i++) {
+    np->resident_pages[i] = p->resident_pages[i];
+  }
+  np->num_swapped_pages = p->num_swapped_pages;
+  np->swap_file = 0;
+  // if(np->swap_file)
+  //   np->swap_file = filedup(np->swap_file);
+  // // np->swap_file = p->swap_file;
+  np->num_swapped_pages = p->num_swapped_pages;
+
   np->sz = p->sz;
+  np->exe_file = p->exe_file;
+  np->stackpages = p->stackpages;
+  if(np->exe_file)
+    idup(np->exe_file);
 
   // copy saved user registers.
   *(np->trapframe) = *(p->trapframe);
@@ -339,6 +385,60 @@ kexit(int status)
       p->ofile[fd] = 0;
     }
   }
+  if(p->swap_file) {
+    printf("[%d] SWAPCLEANUP freed_slots=%d\n", p->pid, p->num_swapped_pages);
+
+    // First, close the file. This decrements the in-memory ref count.
+    fileclose(p->swap_file);
+    p->swap_file = 0;
+
+    // Now, unlink the file from the file system.
+    struct inode *ip, *dp;
+    struct dirent de;
+    char name[DIRSIZ];
+    uint off;
+
+    begin_op();
+    // p->swap_file_name is "swapPID", so its parent is the root dir.
+    if((dp = nameiparent(p->swap_file_name, name)) == 0){
+      // This can happen if another process (e.g., parent) already unlinked it.
+      printf("kexit: nameiparent failed for %s\n", p->swap_file_name);
+      end_op();
+    } else {
+      ilock(dp);
+
+      if((ip = dirlookup(dp, name, &off)) == 0){
+        // Can also happen if another process unlinked it.
+        printf("kexit: dirlookup failed for %s\n", p->swap_file_name);
+        iunlockput(dp);
+        end_op();
+      } else {
+        ilock(ip);
+
+        if(ip->nlink < 1)
+          panic("kexit: unlink swap file nlink < 1");
+        if(ip->type == T_DIR){
+          panic("kexit: swap file is a directory");
+        }
+
+        // Erase the directory entry
+        memset(&de, 0, sizeof(de));
+        if(writei(dp, 0, (uint64)&de, off, sizeof(de)) != sizeof(de))
+          panic("kexit: unlink writei swap file");
+        
+        iunlockput(dp); // Unlocks and puts parent dir
+
+        // Decrement link count and update inode
+        ip->nlink--;
+        iupdate(ip);
+        iunlockput(ip); // Unlocks and puts swap file inode
+
+        end_op();
+      }
+    }
+  }
+
+  // --- MODIFICATION END ---
 
   begin_op();
   iput(p->cwd);

@@ -7,7 +7,7 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "fs.h"
-
+#include "file.h"
 /*
  * the kernel's page table.
  */
@@ -294,7 +294,7 @@ uvmfree(pagetable_t pagetable, uint64 sz)
 // returns 0 on success, -1 on failure.
 // frees any allocated pages on failure.
 int
-uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
+uvmcopy(pagetable_t old, pagetable_t new, uint64 sz, uint64 stackpages)
 {
   pte_t *pte;
   uint64 pa, i;
@@ -306,6 +306,22 @@ uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
       continue;   // page table entry hasn't been allocated
     if((*pte & PTE_V) == 0)
       continue;   // physical page hasn't been allocated
+    pa = PTE2PA(*pte);
+    flags = PTE_FLAGS(*pte);
+    if((mem = kalloc()) == 0)
+      goto err;
+    memmove(mem, (char*)pa, PGSIZE);
+    if(mappages(new, i, PGSIZE, (uint64)mem, flags) != 0){
+      kfree(mem);
+      goto err;
+    }
+  }
+  uint64 bp = TRAPFRAME - (stackpages + 1)*PGSIZE;
+  for(i = bp; i < TRAPFRAME; i += PGSIZE) {
+    if((pte = walk(old, i, 0)) == 0)
+      continue;
+    if((*pte & PTE_V) == 0)
+      continue;
     pa = PTE2PA(*pte);
     flags = PTE_FLAGS(*pte);
     if((mem = kalloc()) == 0)
@@ -454,7 +470,6 @@ vmfault(pagetable_t pagetable, uint64 va, int read)
 {
   uint64 mem;
   struct proc *p = myproc();
-
   if (va >= p->sz)
     return 0;
   va = PGROUNDDOWN(va);
@@ -484,3 +499,277 @@ ismapped(pagetable_t pagetable, uint64 va)
   }
   return 0;
 }
+
+
+
+//SWAPS out the page at va reffered by slot in resident table
+int
+swap_out(struct proc *p, int slot)
+{ 
+  if(p->resident_pages[slot].seq < 0)
+    return -1;
+  uint64 va = p->resident_pages[slot].va;
+  if (slot == -1)
+    return -1; // not resident
+  
+  pte_t *pte = walk(p->pagetable, va, 0);
+  if (!pte || (*pte & PTE_V) == 0)
+    return -1;
+  uint64 pa = PTE2PA(*pte);
+
+  if(*pte & PTE_D){
+    int swap_slot = -1;
+    for (int i = 0; i < MAX_SWAP_PAGES; i++) {
+      int word = i / 32, bit = i % 32;
+      if ((p->swap_slot_usage[word] & (1U << bit)) == 0) {
+        swap_slot = i;
+        p->swap_slot_usage[word] |= (1U << bit);
+        break;
+      }
+    }
+    if (swap_slot == -1){
+      printf("[%d] SWAPFULL\n", p->pid);
+      return -1;
+    }
+    begin_op();
+    // Write the page to the swap file
+    ilock(p->swap_file->ip);
+    int r = writei(p->swap_file->ip, 0, pa, swap_slot * PGSIZE, PGSIZE);
+    iunlock(p->swap_file->ip);
+    end_op();
+    if (r < 0)
+      return -1;
+    *pte = (((uint64)swap_slot << SWAP_SLOT_SHIFT) | (*pte & PTE_FLAGS(*pte)) | PTE_S) & ~PTE_V;
+    printf("[%d] EVICT va=0x%lx state=dirty\n", p->pid, va);
+    printf("[%d] SWAPOUT va=0x%lx slot=%d\n", p->pid, va, swap_slot);
+    
+  }
+  else{
+    printf("[%d] EVICT va=0x%lx state=clean\n", p->pid , p->resident_pages[slot].va);
+    printf("[%d] DISCARD va=0x%lx\n", p->pid, p->resident_pages[slot].va);
+    uvmunmap(p->pagetable, va, 1, 1);
+  }
+
+  if (pte &&( *pte & PTE_S)) { 
+      kfree((void*)pa);
+      sfence_vma(); // flush the tlb
+  }
+
+  p->resident_pages[slot].va = 0;
+  p->resident_pages[slot].seq = -1;
+  p->resident_page_count--;
+  p->num_swapped_pages++;
+
+  return 0;
+}
+
+
+int
+find_swap_slot_for_va(struct proc *p, uint64 va)
+{
+  pte_t *pte = walk(p->pagetable, va, 0);
+  if (pte && (*pte & PTE_S)) {
+  // Swap slot is stored in PTE bits after the flag bits
+  int pte_slot = PTE2SL(*pte); // pte 
+  return pte_slot;
+  }
+  else{
+    return -1;
+  }
+}
+
+int
+read_page_from_swap(struct proc *p, uint64 va, int swap_slot, char *mem)
+{
+  if (!p || !p->swap_file || !mem)
+    return -1;
+  if (swap_slot < 0 || swap_slot >= MAX_SWAP_PAGES)
+    return -1;
+
+  // Check that the swap slot is marked as used
+  int word = swap_slot / 32, bit = swap_slot % 32;
+  if ((p->swap_slot_usage[word] & (1U << bit)) == 0)
+    return -1;
+
+  // Read the page from the swap file at the correct offset
+  uint64 offset = swap_slot * PGSIZE;
+  ilock(p->swap_file->ip);
+  int r = readi(p->swap_file->ip, 0, (uint64)mem, offset, PGSIZE);
+  iunlock(p->swap_file->ip);
+  if(r < 0){
+    int word = swap_slot / 32, bit = swap_slot % 32;
+    p->swap_slot_usage[word] &= ~(1U << bit);
+    return -1;
+  }
+  return 0;
+}
+
+// swaps in, the page at virtual addrress va of process p in memory
+int 
+swap_in(struct proc *p, uint64 va){
+  // sanity checking
+  for (int i = 0; i < MAX_RESIDENT_PAGES; i++) {
+    if (p->resident_pages[i].va == va)
+      return 0; // 0 -> already resident
+  }
+
+  // Find a free slot in resident_pages
+  int free_slot = -1;
+  for (int i = 0; i < MAX_RESIDENT_PAGES; i++) {
+    if (p->resident_pages[i].va == 0 && p->resident_pages[i].seq == -1) {
+      free_slot = i;
+      break;
+    }
+  }
+
+  // If no free slot, need to evict a page
+  if (free_slot == -1) {
+    int victim = find_victim(p);
+    if (victim == -1)
+      return -1; // no page to evict
+
+    // // Swap out the victim page
+    // uint64 victim_va = p->resident_pages[victim].va;
+    
+    if(swap_out(p,victim) == -1){
+      return -1;
+    }
+
+    free_slot = victim;
+  }
+
+  // Allocate a physical page
+  char *mem = kalloc();
+  if (!mem) {
+    printf("[%d] MEMFULL\n", p->pid);
+    int victim = find_victim(p);
+    if (victim == -1)
+      return -1;
+    
+    if(swap_out(p, victim) == -1){
+      return -1;
+    }
+
+    mem = kalloc();
+    if (!mem)
+      return -1;
+  }
+
+  // Read the page from swap file
+  int swap_slot = find_swap_slot_for_va(p, va);
+  if (swap_slot == -1) {
+    kfree(mem);
+    return -1;
+  }
+  if (read_page_from_swap(p, va, swap_slot, mem) < 0) {
+    kfree(mem);
+    return -1;
+  }
+  printf("[%d] SWAPIN va=0x%lx slot=%d\n", p->pid, va, swap_slot);
+  // Clear swap slot usage
+  int word = swap_slot / 32, bit = swap_slot % 32;
+  p->swap_slot_usage[word] &= ~(1U << bit);
+  p->num_swapped_pages--;
+
+  pte_t *pte = walk(p->pagetable, va, 0);
+  if (!pte)
+  {
+    kfree(mem);
+    return -1;
+  }
+
+  // Get all original flags except the swap bit (PTE_S) and add valid flag
+  uint flags = (PTE_FLAGS(*pte) & ~PTE_S) | PTE_V;
+
+  // Map the page with the correct flags
+  if (mappages(p->pagetable, va, PGSIZE, (uint64)mem, flags) != 0) {
+    kfree(mem);
+    return -1;
+  }
+
+  // Update resident_pages
+  p->resident_pages[free_slot].va = va;
+  p->resident_pages[free_slot].seq = p->next_fifo_seq;
+  p->next_fifo_seq++;
+  if (p->next_fifo_seq < 0) p->next_fifo_seq = 0; // wraparound
+  p->resident_page_count++;
+  printf("[%d] RESIDENT va=0x%lx seq=%d\n", p->pid, va, p->resident_pages[free_slot].seq);
+
+  return 0;
+}
+
+#ifdef RANDOM
+static unsigned int next_random = 1;
+static unsigned int
+random(void)
+{
+    next_random = next_random * 1103515245 + 12345;
+    // Return a value within a standard range
+    return (unsigned int)(next_random / 65536) % MAX_RESIDENT_PAGES;
+}
+#endif
+// finds the next victim to evict from the pagetable, returns -1 if error else the index of the victim page in resident_pages
+int 
+find_victim(struct proc *p)
+{
+  int victim = -1;
+#ifdef RANDOM
+  victim = random();
+  if(p->resident_pages[victim].va == 0 && p->resident_pages[victim].seq == -1){
+    for (int i = 0; i < MAX_RESIDENT_PAGES; i++) {
+      // Skip empty slots
+      if (p->resident_pages[i].va == 0 && p->resident_pages[i].seq == -1)
+        continue;
+      victim = i;
+      break;
+    }
+  }
+  printf("[%d] VICTIM va=0x%lx seq=%d algo=RANDOM\n", p->pid, p->resident_pages[victim].va, p->resident_pages[victim].seq);
+#else
+  int min_fifo_seq = __INT_MAX__;
+
+  for (int i = 0; i < MAX_RESIDENT_PAGES; i++) {
+    // Skip empty slots
+    if (p->resident_pages[i].va == 0 && p->resident_pages[i].seq == -1)
+      continue;
+
+    // FIFO: find the page with the smallest fifo_seq (oldest)
+    if (p->resident_pages[i].seq < min_fifo_seq) {
+      min_fifo_seq = p->resident_pages[i].seq;
+      victim = i;
+    }
+  }
+  if(victim != -1){
+    printf("[%d] VICTIM va=0x%lx seq=%d algo=FIFO\n", p->pid, p->resident_pages[victim].va, p->resident_pages[victim].seq);
+  }
+#endif
+  return victim;
+}
+
+int
+add_resident_page(struct proc *p, uint64 va)
+{
+  // Find a free slot in resident_pages
+  for (int i = 0; i < MAX_RESIDENT_PAGES; i++) {
+    if (p->resident_pages[i].va == 0 && p->resident_pages[i].seq == -1) {
+      p->resident_pages[i].va = va;
+      p->resident_pages[i].seq = p->next_fifo_seq++;      
+      if (p->next_fifo_seq < 0) p->next_fifo_seq = 0; // wraparound
+      p->resident_page_count++;
+      return i; // return the slot index
+    }
+  }
+  // No free slot found, need to evict a page
+  int victim = find_victim(p);
+  if (victim == -1)
+    return -1;
+  if (swap_out(p, victim) == -1)
+    return -1;
+  // Now the victim slot is free, use it
+  p->resident_pages[victim].va = va;
+  p->resident_pages[victim].seq = p->next_fifo_seq++;
+  if (p->next_fifo_seq < 0) p->next_fifo_seq = 0; // wraparound
+  p->resident_page_count++;
+  return victim;
+}
+

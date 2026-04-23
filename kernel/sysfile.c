@@ -15,6 +15,7 @@
 #include "sleeplock.h"
 #include "file.h"
 #include "fcntl.h"
+#include "memlayout.h"
 
 // Fetch the nth word-sized system call argument as a file descriptor
 // and return both the descriptor and the corresponding struct file.
@@ -242,7 +243,7 @@ bad:
   return -1;
 }
 
-static struct inode*
+struct inode*
 create(char *path, short type, short major, short minor)
 {
   struct inode *ip, *dp;
@@ -503,3 +504,88 @@ sys_pipe(void)
   }
   return 0;
 }
+
+// ###########################################################LLM GENERATED##########################################################
+static void
+get_page_info(struct proc* p, uint64 va, struct page_stat* ps) {
+    pte_t *pte = walk(p->pagetable, va, 0);
+    ps->va = va;
+    ps->seq = -1;
+    ps->swap_slot = -1;
+    ps->is_dirty = 0;
+
+    if (pte != 0 && (*pte & PTE_V)) {
+        // Page is RESIDENT
+        ps->state = RESIDENT;
+        ps->is_dirty = (*pte & PTE_D) ? 1 : 0;
+        
+        // Find the sequence number from the resident_pages array
+        for(int i = 0; i < MAX_RESIDENT_PAGES; i++) {
+            if(p->resident_pages[i].va == va) {
+                ps->seq = p->resident_pages[i].seq;
+                break;
+            }
+        }
+    } else if (pte != 0 && (*pte & PTE_S)) {
+        // Page is SWAPPED
+        ps->state = SWAPPED;
+        ps->is_dirty = 1; // Swapped pages are considered dirty
+        ps->swap_slot = PTE2SL(*pte); // Extract slot number from PTE
+    } else {
+        // Page is UNMAPPED or not user-accessible (like the guard page)
+        ps->state = UNMAPPED;
+    }
+}
+
+
+uint64
+sys_memstat(void){
+  uint64 addr;
+  struct proc* p = myproc();
+  struct proc_mem_stat stats;
+  argaddr(0, &addr);
+
+  stats.pid = p->pid;
+  // Total pages: heap pages (rounded up) + stack pages + guard page + trapframe
+  stats.num_pages_total = PGROUNDUP(p->sz) / PGSIZE + p->stackpages + 1 + 1 ;
+  stats.num_resident_pages = p->resident_page_count;
+  stats.num_swapped_pages = p->num_swapped_pages;
+  stats.next_fifo_seq = p->next_fifo_seq;
+  int count = 0;
+
+  // --- Heap Pages ---
+  for (uint64 va = 0; va < p->sz && count < MAX_PAGES_INFO; va += PGSIZE) {
+    get_page_info(p, va, &stats.pages[count]);
+    count++;
+  }
+  // --- Guard Page ---
+  if (count < MAX_PAGES_INFO) {
+      uint64 guard_va = TRAPFRAME - (p->stackpages + 1) * PGSIZE;
+      get_page_info(p, guard_va, &stats.pages[count]);
+      count++;
+  }
+  // --- Stack Pages (iterating from top down) ---
+  if (p->stackpages > 0) {
+      uint64 stack_top = TRAPFRAME;
+      // Start from the highest stack page, go down to the lowest
+      for (uint i = 0; i < p->stackpages && count < MAX_PAGES_INFO; i++) {
+          uint64 va = stack_top - (i + 1) * PGSIZE;
+          get_page_info(p, va, &stats.pages[count]);
+          count++;
+      }
+  }
+  // --- Trapframe Page ---
+  if (count < MAX_PAGES_INFO) {
+      get_page_info(p, TRAPFRAME, &stats.pages[count]);
+      count++;
+  }
+  
+
+  if (copyout(p->pagetable, addr, (char *)&stats, sizeof(stats)) < 0) {
+    return -1;
+  }
+
+  return 0;
+}
+
+// ###########################################################LLM GENERATED END##########################################################

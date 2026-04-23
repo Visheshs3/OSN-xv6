@@ -5,6 +5,7 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "defs.h"
+#include "elf.h"
 
 struct spinlock tickslock;
 uint ticks;
@@ -28,6 +29,18 @@ trapinithart(void)
 {
   w_stvec((uint64)kernelvec);
 }
+
+//converts ELF permissions to pte flags
+static int flags2perm(int flags)
+{
+    int perm = 0;
+    if(flags & 0x1)
+      perm = PTE_X;
+    if(flags & 0x2)
+      perm |= PTE_W;
+    return perm;
+}
+
 
 //
 // handle an interrupt, exception, or system call from user space.
@@ -68,15 +81,183 @@ usertrap(void)
     syscall();
   } else if((which_dev = devintr()) != 0){
     // ok
-  } else if((r_scause() == 15 || r_scause() == 13) &&
-            vmfault(p->pagetable, r_stval(), (r_scause() == 13)? 1 : 0) != 0) {
-    // page fault on lazily-allocated page
-  } else {
+  } 
+else if(r_scause() == 12 || r_scause() == 15 || r_scause() == 13){
+    uint64 va2 = r_stval();  // va that caused page fault
+    // If its the write fault then make it dirty and give weite permission, if its present in the mem
+    char* mem = 0;
+    struct elfhdr elf;
+    struct proghdr ph;
+    uint permissions = 0;
+    uint64 stack_bottom = TRAPFRAME - (p->stackpages + 1) * PGSIZE;
+    uint64 va = PGROUNDDOWN(va2);
+
+    if ((va2 >= p->sz) && (va2 >= TRAPFRAME || va2 < stack_bottom)){
+      printf("[%d] KILL invalid-access va=0x%lx access=%s\n", p->pid, r_stval(), (r_scause() == 15) ? "write" : "read");
+      setkilled(p);
+      goto out;
+    }
+
+    pte_t *pte = walk(p->pagetable, va, 0);
+
+    if(r_scause() == 15 && pte != 0 && (*pte & PTE_V) && !(*pte & PTE_W)) {
+        *pte |= PTE_D; 
+        *pte |= PTE_W;
+        goto out;
+    }
+    
+    const char *access_type = (r_scause() == 15) ? "write" : ((r_scause() == 13) ? "read" : "exec");
+    if(pte && (*pte & PTE_S))
+      printf("[%d] PAGEFAULT va=0x%lx access=%s cause=\"swap\"\n", p->pid, va2, access_type);
+    else if(va2 < TRAPFRAME && va2 >= stack_bottom)
+      printf("[%d] PAGEFAULT va=0x%lx access=%s cause=\"stack\"\n", p->pid, va2, access_type);
+    else{
+      int segment_found = 0;
+
+      ilock(p->exe_file);
+      if(readi(p->exe_file, 0, (uint64)&elf, 0, sizeof(elf)) != sizeof(elf))
+        goto bad;
+      // Find the program segment that this virtual address belongs to.
+      for(int i=0, off=elf.phoff; i<elf.phnum; i++, off+=sizeof(ph)){
+        if(readi(p->exe_file, 0, (uint64)&ph, off, sizeof(ph)) != sizeof(ph))
+          goto bad;
+        if(ph.type != ELF_PROG_LOAD)
+          continue;
+        if( va >= ph.vaddr && va < ph.vaddr + ph.memsz){
+          segment_found = 1;
+          break;
+        }
+      }
+      iunlock(p->exe_file);
+
+      if(segment_found)
+        printf("[%d] PAGEFAULT va=0x%lx access=%s cause=\"code\"\n", p->pid, va2, access_type);
+      else
+        printf("[%d] PAGEFAULT va=0x%lx access=%s cause=\"heap\"\n", p->pid, va2, access_type);
+    }
+
+    
+
+    if(pte != 0 && (*pte & PTE_S)) {
+        if(swap_in(p, va) < 0) {
+            setkilled(p);
+            goto out;
+        }
+        goto out;
+    }
+
+    // If page already exists, we are just updating permissions (e.g., adding PTE_X).
+    if(pte != 0 && (*pte & PTE_V)) {
+        mem = (char*)PTE2PA(*pte); 
+    } else {
+      mem = kalloc();
+      if (mem == 0) { // if we cannot allocate memory then we need to find a victim page
+        printf("[%d] MEMFULL\n", p->pid);
+        
+        int victim_idx = find_victim(p);
+        if(victim_idx == -1) {
+          printf("[%d] usertrap: no victim found for eviction\n", p->pid);
+            setkilled(p);
+            goto out;
+        }
+        
+        if(swap_out(p, victim_idx) < 0){
+            printf("[%d] KILL swap-exhausted\n", p->pid);
+            setkilled(p);
+            goto out;
+        }
+        mem = kalloc(); // This should now succeed.
+        if(!mem){
+          setkilled(p);
+            goto out;
+        }
+      }
+      memset(mem, 0, PGSIZE);
+    }
+    
+    int segment_found = 0;
+
+    ilock(p->exe_file);
+    if(readi(p->exe_file, 0, (uint64)&elf, 0, sizeof(elf)) != sizeof(elf))
+      goto bad;
+
+    // Find the program segment that this virtual address belongs to.
+    for(int i=0, off=elf.phoff; i<elf.phnum; i++, off+=sizeof(ph)){
+      if(readi(p->exe_file, 0, (uint64)&ph, off, sizeof(ph)) != sizeof(ph))
+        goto bad;
+      if(ph.type != ELF_PROG_LOAD)
+        continue;
+      
+      if( va >= ph.vaddr && va < ph.vaddr + ph.memsz){
+        segment_found = 1;
+        permissions = (flags2perm(ph.flags) | PTE_R | PTE_U) & ~(PTE_W) ;
+        // Correctly calculate the offset in the file and the number of bytes to read.
+        uint page_offset_in_segment = va - ph.vaddr;
+        if (page_offset_in_segment < ph.filesz) {
+            uint file_offset = ph.off + page_offset_in_segment;
+            uint bytes_to_read = ph.filesz - page_offset_in_segment;
+            if (bytes_to_read > PGSIZE) {
+                bytes_to_read = PGSIZE;
+            }
+            // Read from the executable into our physical page.
+            if(readi(p->exe_file, 0, (uint64)mem, file_offset, bytes_to_read) < 0)
+                goto bad;
+        }
+        break;
+      }
+    }
+    iunlock(p->exe_file);
+
+    // If the VA is not in any program segment, it's a heap/stack page.
+    if(!segment_found) {
+      printf("[%d] ALLOC va=0x%lx\n", p->pid, va);
+      permissions = PTE_R | PTE_U;
+      // The page is already zeroed from kalloc.
+    }else {
+      printf("[%d] LOADEXEC va=0x%lx\n", p->pid, va);
+    }
+    
+    // If we allocated a new page, map it. Otherwise, update permissions of the existing one.
+    if(pte == 0 || !(*pte & PTE_V)) {
+      if(mappages(p->pagetable, va, PGSIZE, (uint64)mem, permissions) != 0){
+        kfree(mem);
+        setkilled(p);
+        goto out;
+      }
+      int res_slot;
+      if((res_slot = add_resident_page(p, va)) < 0){
+        setkilled(p);
+        goto out;
+      }
+      if(va2 < TRAPFRAME && va2 >= stack_bottom){
+        p->stackpages++;
+      }
+      printf("[%d] RESIDENT va=0x%lx seq=%d\n", p->pid, va, p->resident_pages[res_slot].seq);
+    }
+    else{
+      *pte |= permissions;
+      if(va2 < TRAPFRAME && va2 >= stack_bottom){
+        p->stackpages++;
+      }
+      sfence_vma(); // Flush TLB
+    }
+
+    goto out;
+
+  bad:
+    iunlock(p->exe_file);
+    printf("usertrap(): failed to handle page fault pid=%d\n", p->pid);
+    if(mem && (pte == 0 || !(*pte & PTE_V))) // Only free if we newly allocated it
+        kfree(mem);
+    setkilled(p);
+  }
+ else {
     printf("usertrap(): unexpected scause 0x%lx pid=%d\n", r_scause(), p->pid);
     printf("            sepc=0x%lx stval=0x%lx\n", r_sepc(), r_stval());
     setkilled(p);
   }
 
+out:
   if(killed(p))
     kexit(-1);
 

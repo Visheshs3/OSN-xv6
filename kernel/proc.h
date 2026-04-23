@@ -1,3 +1,4 @@
+#include "memstat.h"
 // Saved registers for kernel context switches.
 struct context {
   uint64 ra;
@@ -104,4 +105,17 @@ struct proc {
   struct file *ofile[NOFILE];  // Open files
   struct inode *cwd;           // Current directory
   char name[16];               // Process name (debugging)
+  struct inode *exe_file;      // inode exe_file for lazy loading
+  uint64 stackpages;           // stackpages in stack
+
+  struct page_stat resident_pages[MAX_RESIDENT_PAGES];
+  // int fifo_head;  // position at which fifo is
+  int next_fifo_seq; // next page to evict
+  int resident_page_count;  // total pages in the memory
+
+  struct file *swap_file;
+  char swap_file_name[32];
+  uint swap_slot_usage[MAX_SWAP_PAGES / 32]; // Bitmap is used because in the uint there are 32 bits and we can use each bits as a different slots
+  int num_swapped_pages;  // tota pages that are swapped out 
+
 };

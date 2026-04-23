@@ -46,3 +46,11 @@ You will need a RISC-V "newlib" tool chain from
 https://github.com/riscv/riscv-gnu-toolchain, and qemu compiled for
 riscv64-softmmu.  Once they are installed, and in your shell
 search path, you can run "make qemu".
+## Random Page Replacement Policy in xv6
+
+
+1.  **Page Fault:** When a process tries to access a virtual address that isn't mapped to a physical page (a page fault), the kernel's page fault handler is invoked.
+2.  **Memory Allocation:** The kernel attempts to allocate a free physical page to satisfy the fault.
+3.  **Page Replacement (if necessary):** If there are no free physical pages available, the kernel must choose a page to evict. The random policy is used here.
+4.  **Random Selection:** The kernel uses a simple Linear Congruential Generator (LCG) to generate a random number, which is then used to select a victim page from the resident pages of the process. The LCG is implemented as follows:
+

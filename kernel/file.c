@@ -30,7 +30,7 @@ struct file*
 filealloc(void)
 {
   struct file *f;
-
+  
   acquire(&ftable.lock);
   for(f = ftable.file; f < ftable.file + NFILE; f++){
     if(f->ref == 0){
@@ -60,7 +60,6 @@ void
 fileclose(struct file *f)
 {
   struct file ff;
-
   acquire(&ftable.lock);
   if(f->ref < 1)
     panic("fileclose");
